@@ -1,0 +1,4 @@
+# Example /etc/rc.conf snippet for Realtek RTL8852BE (if_rtw89) on FreeBSD 16-CURRENT
+# Keep roaming manual so net80211 does not race wpa_supplicant during boot.
+wlans_rtw890="wlan0"
+ifconfig_wlan0="WPA DHCP roaming manual"

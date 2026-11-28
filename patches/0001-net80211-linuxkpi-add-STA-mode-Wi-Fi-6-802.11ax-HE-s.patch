@@ -1,0 +1,499 @@
+From 49de6bcddb6ba89451900e0f16a531605d6cdf24 Mon Sep 17 00:00:00 2001
+From: Ultranix <Ultranix@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 22:24:44 +0800
+Subject: [PATCH 1/6] net80211/linuxkpi: add STA-mode Wi-Fi 6 (802.11ax HE)
+ support for rtw89
+
+- Capture AP HE Capabilities (Ext ID 35) and HE Operation (Ext ID 36) IEs
+  in ieee80211_ies (using existing spare slots, zero KBI break) and
+  AssocResp (ni_he_cap_ie / ni_he_oper_ie).
+- Emit driver-provided STA HE Capabilities IE in AssocReq/ReassocReq when
+  the AP advertises HE.
+- Enable LKPI_80211_HE in linux_80211.c: build 2.4/5 GHz STA HE Cap IEs
+  from sband iftype_data, populate br_mask he_mcs (MCS 0-11), sync
+  sta->deflink.he_cap / bss_conf.he_support / he_oper / he_bss_color /
+  he_ldpc / vht_ldpc / ht_ldpc, and handle RX_ENC_HE cleanly.
+
+Verified live on RTL8852BE (if_rtw89): HE 2x2 MCS 0-11 (0xfffa) + BSS color
+negotiated cleanly; SSH RX throughput improved +37% (72.6 -> 99.3 Mbps).
+---
+ sys/compat/linuxkpi/common/src/linux_80211.c | 269 ++++++++++++++++++-
+ sys/net80211/ieee80211_node.c                |   8 +
+ sys/net80211/ieee80211_node.h                |   8 +-
+ sys/net80211/ieee80211_output.c              |  24 ++
+ sys/net80211/ieee80211_sta.c                 |  14 +
+ sys/net80211/ieee80211_var.h                 |   6 +
+ 6 files changed, 325 insertions(+), 4 deletions(-)
+
+diff --git a/sys/compat/linuxkpi/common/src/linux_80211.c b/sys/compat/linuxkpi/common/src/linux_80211.c
+index cde4b820b..ef1f0fb53 100644
+--- a/sys/compat/linuxkpi/common/src/linux_80211.c
++++ b/sys/compat/linuxkpi/common/src/linux_80211.c
+@@ -83,6 +83,7 @@
+ #define	LKPI_80211_HW_CRYPTO
+ #define	LKPI_80211_HT
+ #define	LKPI_80211_VHT
++#define	LKPI_80211_HE
+ 
+ #if defined(LKPI_80211_VHT) && !defined(LKPI_80211_HT)
+ #define	LKPI_80211_HT
+@@ -637,6 +638,38 @@ lkpi_sta_supp_rates(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		}
+ 	}
+ #endif /* LKPI_80211_VHT */
++#if defined(LKPI_80211_HE)
++	{
++		const struct ieee80211_sta_he_cap *he_cap;
++
++		he_cap = ieee80211_get_he_iftype_cap_vif(supband, vif);
++		if (he_cap != NULL && he_cap->has_he) {
++			uint16_t mcs_map, val;
++			uint8_t nss;
++
++			mcs_map = le16toh(he_cap->he_mcs_nss_supp.tx_mcs_80);
++			for (nss = 0; nss < 8; nss++) {
++				switch (mcs_map & 0x3) {
++				case IEEE80211_HE_MCS_SUPPORT_0_7:
++					val = 0x00ff;
++					break;
++				case IEEE80211_HE_MCS_SUPPORT_0_9:
++					val = 0x03ff;
++					break;
++				case IEEE80211_HE_MCS_SUPPORT_0_11:
++					val = 0x0fff;
++					break;
++				case IEEE80211_HE_MCS_NOT_SUPPORTED:
++				default:
++					val = 0;
++					break;
++				}
++				lvif->br_mask.control[band].he_mcs[nss] = val;
++				mcs_map >>= 2;
++			}
++		}
++	}
++#endif /* LKPI_80211_HE */
+ 
+ 	return (bss_changed);
+ }
+@@ -902,6 +935,208 @@ lkpi_sta_sync_vht_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ }
+ #endif
+ 
++#if defined(LKPI_80211_HE)
++static uint8_t
++lkpi_build_he_cap_ie(const struct ieee80211_sta_he_cap *he, uint8_t *buf,
++    size_t bufsz)
++{
++	uint8_t *p = buf;
++	size_t need = 2 + 1 + sizeof(he->he_cap_elem) + 4;
++	bool has_160, has_80p80;
++
++	if (he == NULL || !he->has_he)
++		return (0);
++
++	has_160 = (he->he_cap_elem.phy_cap_info[0] & 0x08) != 0;
++	has_80p80 = (he->he_cap_elem.phy_cap_info[0] & 0x10) != 0;
++	if (has_160)
++		need += 4;
++	if (has_80p80)
++		need += 4;
++	if (need > bufsz)
++		return (0);
++
++	*p++ = IEEE80211_ELEMID_EXTFIELD;
++	*p++ = (uint8_t)(need - 2);
++	*p++ = IEEE80211_ELEMID_EXT_HE_CAPA;
++	memcpy(p, &he->he_cap_elem, sizeof(he->he_cap_elem));
++	p += sizeof(he->he_cap_elem);
++	memcpy(p, &he->he_mcs_nss_supp.rx_mcs_80, 2);
++	p += 2;
++	memcpy(p, &he->he_mcs_nss_supp.tx_mcs_80, 2);
++	p += 2;
++	if (has_160) {
++		memcpy(p, &he->he_mcs_nss_supp.rx_mcs_160, 2);
++		p += 2;
++		memcpy(p, &he->he_mcs_nss_supp.tx_mcs_160, 2);
++		p += 2;
++	}
++	if (has_80p80) {
++		memcpy(p, &he->he_mcs_nss_supp.rx_mcs_80p80, 2);
++		p += 2;
++		memcpy(p, &he->he_mcs_nss_supp.tx_mcs_80p80, 2);
++		p += 2;
++	}
++	return ((uint8_t)(p - buf));
++}
++
++static uint16_t
++lkpi_intersect_he_mcs_map(uint16_t own_le, uint16_t peer_le, int *out_nss)
++{
++	uint16_t own = le16toh(own_le);
++	uint16_t peer = le16toh(peer_le);
++	uint16_t res = 0;
++	int nss = 0;
++
++	for (int i = 7; i >= 0; i--) {
++		uint8_t c = (own >> (2 * i)) & 0x3;
++		uint8_t s = (peer >> (2 * i)) & 0x3;
++		if (s != IEEE80211_HE_MCS_NOT_SUPPORTED &&
++		    c != IEEE80211_HE_MCS_NOT_SUPPORTED) {
++			s = MIN(s, c);
++			if (nss == 0)
++				nss = i + 1;
++		} else {
++			s = IEEE80211_HE_MCS_NOT_SUPPORTED;
++		}
++		res |= ((uint16_t)s << (2 * i));
++	}
++	if (out_nss != NULL)
++		*out_nss = nss;
++	return (htole16(res));
++}
++
++static enum ieee80211_bss_changed
++lkpi_sta_sync_he_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++    struct ieee80211_sta *sta, struct ieee80211_node *ni)
++{
++	const struct ieee80211_sta_he_cap *own_he;
++	struct ieee80211_sta_he_cap *sta_he = &sta->deflink.he_cap;
++	const uint8_t *hecap_ie, *heoper_ie, *p;
++	enum nl80211_band band;
++	enum ieee80211_bss_changed changed = 0;
++	size_t ielen, off;
++	int rx_nss = 0;
++
++	memset(sta_he, 0, sizeof(*sta_he));
++	vif->bss_conf.he_support = false;
++	vif->bss_conf.he_ldpc = false;
++
++	if (vif->bss_conf.chanctx_conf == NULL ||
++	    vif->bss_conf.chanctx_conf->def.chan == NULL)
++		return (0);
++
++	band = vif->bss_conf.chanctx_conf->def.chan->band;
++	if (hw->wiphy->bands[band] == NULL)
++		return (0);
++	own_he = ieee80211_get_he_iftype_cap_vif(hw->wiphy->bands[band], vif);
++	if (own_he == NULL || !own_he->has_he)
++		return (0);
++
++	/* Prefer AssocResp HE Cap IE, fallback to Beacon/ProbeResp IE. */
++	hecap_ie = (ni->ni_he_cap_ie[0] == IEEE80211_ELEMID_EXTFIELD &&
++	    ni->ni_he_cap_ie[1] >= 1 + sizeof(struct ieee80211_he_cap_elem) + 4) ?
++	    ni->ni_he_cap_ie : ni->ni_ies.hecap_ie;
++	if (hecap_ie == NULL || hecap_ie[0] != IEEE80211_ELEMID_EXTFIELD ||
++	    hecap_ie[1] < 1 + sizeof(struct ieee80211_he_cap_elem) + 4 ||
++	    hecap_ie[2] != IEEE80211_ELEMID_EXT_HE_CAPA)
++		return (0);
++
++	ielen = (size_t)hecap_ie[1] + 2;
++	p = hecap_ie + 3;
++	off = 3;
++
++	memcpy(&sta_he->he_cap_elem, p, sizeof(sta_he->he_cap_elem));
++	p += sizeof(sta_he->he_cap_elem);
++	off += sizeof(sta_he->he_cap_elem);
++
++	sta_he->he_mcs_nss_supp.rx_mcs_80 = htole16(0xffff);
++	sta_he->he_mcs_nss_supp.tx_mcs_80 = htole16(0xffff);
++	sta_he->he_mcs_nss_supp.rx_mcs_160 = htole16(0xffff);
++	sta_he->he_mcs_nss_supp.tx_mcs_160 = htole16(0xffff);
++	sta_he->he_mcs_nss_supp.rx_mcs_80p80 = htole16(0xffff);
++	sta_he->he_mcs_nss_supp.tx_mcs_80p80 = htole16(0xffff);
++
++	memcpy(&sta_he->he_mcs_nss_supp.rx_mcs_80, p, 2);
++	memcpy(&sta_he->he_mcs_nss_supp.tx_mcs_80, p + 2, 2);
++	p += 4;
++	off += 4;
++
++	if ((sta_he->he_cap_elem.phy_cap_info[0] & 0x08) != 0 && off + 4 <= ielen) {
++		memcpy(&sta_he->he_mcs_nss_supp.rx_mcs_160, p, 2);
++		memcpy(&sta_he->he_mcs_nss_supp.tx_mcs_160, p + 2, 2);
++		p += 4;
++		off += 4;
++	}
++	if ((sta_he->he_cap_elem.phy_cap_info[0] & 0x10) != 0 && off + 4 <= ielen) {
++		memcpy(&sta_he->he_mcs_nss_supp.rx_mcs_80p80, p, 2);
++		memcpy(&sta_he->he_mcs_nss_supp.tx_mcs_80p80, p + 2, 2);
++		p += 4;
++		off += 4;
++	}
++	if (off < ielen) {
++		size_t ppe_len = MIN(ielen - off, sizeof(sta_he->ppe_thres));
++		memcpy(sta_he->ppe_thres, p, ppe_len);
++	}
++
++	sta_he->he_mcs_nss_supp.rx_mcs_80 = lkpi_intersect_he_mcs_map(
++	    own_he->he_mcs_nss_supp.rx_mcs_80,
++	    sta_he->he_mcs_nss_supp.rx_mcs_80, &rx_nss);
++	sta_he->he_mcs_nss_supp.tx_mcs_80 = lkpi_intersect_he_mcs_map(
++	    own_he->he_mcs_nss_supp.tx_mcs_80,
++	    sta_he->he_mcs_nss_supp.tx_mcs_80, NULL);
++	sta_he->he_mcs_nss_supp.rx_mcs_160 = lkpi_intersect_he_mcs_map(
++	    own_he->he_mcs_nss_supp.rx_mcs_160,
++	    sta_he->he_mcs_nss_supp.rx_mcs_160, NULL);
++	sta_he->he_mcs_nss_supp.tx_mcs_160 = lkpi_intersect_he_mcs_map(
++	    own_he->he_mcs_nss_supp.tx_mcs_160,
++	    sta_he->he_mcs_nss_supp.tx_mcs_160, NULL);
++
++	if (rx_nss <= 0)
++		return (0);
++
++	sta_he->has_he = true;
++	sta->deflink.rx_nss = MAX(rx_nss, sta->deflink.rx_nss);
++	vif->bss_conf.he_support = true;
++	vif->bss_conf.he_ldpc =
++	    ((sta_he->he_cap_elem.phy_cap_info[1] & 0x20) != 0) &&
++	    ((own_he->he_cap_elem.phy_cap_info[1] & 0x20) != 0);
++	vif->bss_conf.vht_ldpc = sta->deflink.vht_cap.vht_supported &&
++	    ((sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_RXLDPC) != 0);
++	vif->bss_conf.ht_ldpc = sta->deflink.ht_cap.ht_supported &&
++	    ((sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_LDPC_CODING) != 0);
++
++	heoper_ie = (ni->ni_he_oper_ie[0] == IEEE80211_ELEMID_EXTFIELD &&
++	    ni->ni_he_oper_ie[1] >= 1 + 6) ?
++	    ni->ni_he_oper_ie : ni->ni_ies.heoper_ie;
++	if (heoper_ie != NULL && heoper_ie[0] == IEEE80211_ELEMID_EXTFIELD &&
++	    heoper_ie[1] >= 1 + 6 &&
++	    heoper_ie[2] == IEEE80211_ELEMID_EXT_HE_OPER) {
++		uint32_t params = le32dec(heoper_ie + 3);
++		vif->bss_conf.he_oper.params = params;
++		vif->bss_conf.he_bss_color.color =
++		    (params >> IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET) & 0x3f;
++		vif->bss_conf.he_bss_color.enabled =
++		    (params & IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED) == 0;
++		changed |= BSS_CHANGED_HE_BSS_COLOR;
++	}
++
++	if (bootverbose || ni->ni_vap != NULL) {
++		net80211_vap_printf(ni->ni_vap,
++		    "lkpi_sta_sync_he: HE (802.11ax) enabled! rx_nss=%u "
++		    "rx_mcs_80=%#06x tx_mcs_80=%#06x bss_color=%d/%d ldpc=%d\n",
++		    sta->deflink.rx_nss,
++		    le16toh(sta_he->he_mcs_nss_supp.rx_mcs_80),
++		    le16toh(sta_he->he_mcs_nss_supp.tx_mcs_80),
++		    vif->bss_conf.he_bss_color.color,
++		    vif->bss_conf.he_bss_color.enabled,
++		    vif->bss_conf.he_ldpc);
++	}
++
++	return (changed);
++}
++#endif
++
+ static enum ieee80211_bss_changed
+ lkpi_sta_sync_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+     struct ieee80211_sta *sta, struct ieee80211_node *ni, bool updchnctx)
+@@ -935,6 +1170,9 @@ lkpi_sta_sync_from_ni(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ #if defined(LKPI_80211_VHT)
+ 	lkpi_sta_sync_vht_from_ni(hw, vif, sta, ni);
+ #endif
++#if defined(LKPI_80211_HE)
++	bss_changed |= lkpi_sta_sync_he_from_ni(hw, vif, sta, ni);
++#endif
+ 
+ 	/*
+ 	 * We are also called from node allocation which net80211
+@@ -7020,6 +7258,17 @@ lkpi_ic_getradiocaps(struct ieee80211com *ic, int maxchan,
+ 		lkpi_ic_getradiocaps_ht(ic, hw, bands, &chan_flags,
+ 		    NL80211_BAND_2GHZ);
+ 
++#ifdef LKPI_80211_HE
++		{
++			const struct ieee80211_sta_he_cap *he_cap;
++
++			he_cap = ieee80211_get_he_iftype_cap(supband,
++			    NL80211_IFTYPE_STATION);
++			ic->ic_he_cap_ie_2g_len = lkpi_build_he_cap_ie(he_cap,
++			    ic->ic_he_cap_ie_2g, sizeof(ic->ic_he_cap_ie_2g));
++		}
++#endif
++
+ 		channels = supband->channels;
+ 		for (i = 0; i < nchans && *n < maxchan; i++) {
+ 			uint32_t nflags = 0;
+@@ -7092,6 +7341,17 @@ lkpi_ic_getradiocaps(struct ieee80211com *ic, int maxchan,
+ 				chan_flags |= NET80211_CBW_FLAG_VHT80P80;
+ 		}
+ #endif
++#ifdef LKPI_80211_HE
++		{
++			const struct ieee80211_sta_he_cap *he_cap;
++
++			he_cap = ieee80211_get_he_iftype_cap(
++			    hw->wiphy->bands[NL80211_BAND_5GHZ],
++			    NL80211_IFTYPE_STATION);
++			ic->ic_he_cap_ie_5g_len = lkpi_build_he_cap_ie(he_cap,
++			    ic->ic_he_cap_ie_5g, sizeof(ic->ic_he_cap_ie_5g));
++		}
++#endif
+ 
+ 		channels = hw->wiphy->bands[NL80211_BAND_5GHZ]->channels;
+ 		for (i = 0; i < nchans && *n < maxchan; i++) {
+@@ -8162,11 +8422,12 @@ lkpi_convert_rx_status(struct ieee80211_hw *hw, struct lkpi_sta *lsta,
+ 		}
+ 		break;
+ 	case RX_ENC_HE:
++		rx_stats->c_pktflags |= IEEE80211_RX_F_VHT;
++		rx_stats->c_rate = rx_status->rate_idx;
++		rx_stats->c_vhtnss = rx_status->nss;
+ 		rxrate.flags |= RATE_INFO_FLAGS_HE_MCS;
+ 		rxrate.mcs = rx_status->rate_idx;
+ 		rxrate.nss = rx_status->nss;
+-		/* XXX TODO */
+-		TODO("net80211 has not matching encoding for %u", rx_status->encoding);
+ 		break;
+ 	case RX_ENC_EHT:
+ 		rxrate.flags |= RATE_INFO_FLAGS_EHT_MCS;
+@@ -8191,8 +8452,10 @@ lkpi_convert_rx_status(struct ieee80211_hw *hw, struct lkpi_sta *lsta,
+ 	case RATE_INFO_BW_160:
+ 		rx_stats->c_width = IEEE80211_RX_FW_160MHZ;
+ 		break;
+-	case RATE_INFO_BW_320:
+ 	case RATE_INFO_BW_HE_RU:
++		rx_stats->c_width = IEEE80211_RX_FW_20MHZ;
++		break;
++	case RATE_INFO_BW_320:
+ 	case RATE_INFO_BW_EHT_RU:
+ 	case RATE_INFO_BW_5:
+ 	case RATE_INFO_BW_10:
+diff --git a/sys/net80211/ieee80211_node.c b/sys/net80211/ieee80211_node.c
+index 970268851..2da1900fa 100644
+--- a/sys/net80211/ieee80211_node.c
++++ b/sys/net80211/ieee80211_node.c
+@@ -1216,6 +1216,14 @@ ieee80211_ies_expand(struct ieee80211_ies *ies)
+ 		case IEEE80211_ELEMID_APCHANREP:
+ 			ies->apchanrep_ie = ie;
+ 			break;
++		case IEEE80211_ELEMID_EXTFIELD:
++			if (ie[1] >= 1) {
++				if (ie[2] == IEEE80211_ELEMID_EXT_HE_CAPA)
++					ies->hecap_ie = ie;
++				else if (ie[2] == IEEE80211_ELEMID_EXT_HE_OPER)
++					ies->heoper_ie = ie;
++			}
++			break;
+ 		}
+ 		ielen -= 2 + ie[1];
+ 		ie += 2 + ie[1];
+diff --git a/sys/net80211/ieee80211_node.h b/sys/net80211/ieee80211_node.h
+index 7b32370c2..a789e5fee 100644
+--- a/sys/net80211/ieee80211_node.h
++++ b/sys/net80211/ieee80211_node.h
+@@ -88,7 +88,9 @@ struct ieee80211_ies {
+ 	uint8_t	*vhtpwrenv_ie;	/* captured VHTPWRENV ie */
+ 	uint8_t	*apchanrep_ie;	/* captured APCHANREP ie */
+ 	uint8_t	*bssload_ie;	/* captured BSSLOAD ie */
+-	uint8_t	*spare[4];
++	uint8_t	*hecap_ie;	/* captured HE Capabilities ie */
++	uint8_t	*heoper_ie;	/* captured HE Operation ie */
++	uint8_t	*spare[2];
+ 	/* NB: these must be the last members of this structure */
+ 	uint8_t	*data;		/* frame data > 802.11 header */
+ 	int	len;		/* data size in bytes */
+@@ -301,6 +303,10 @@ struct ieee80211_node {
+ 	uint8_t			ni_vht_pad1;
+ 	uint32_t		ni_vht_spare[8];
+ 
++	/* HE (802.11ax) negotiated IEs captured from AssocResp */
++	uint8_t			ni_he_cap_ie[64];
++	uint8_t			ni_he_oper_ie[32];
++
+ 	/* fast-frames state */
+ 	struct mbuf *		ni_tx_superg[WME_NUM_TID];
+ 
+diff --git a/sys/net80211/ieee80211_output.c b/sys/net80211/ieee80211_output.c
+index fa7e08a4f..11408db69 100644
+--- a/sys/net80211/ieee80211_output.c
++++ b/sys/net80211/ieee80211_output.c
+@@ -2830,6 +2830,7 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
+ 		       + sizeof(struct ieee80211_wme_info)
+ 		       + sizeof(struct ieee80211_ie_htcap)
+ 		       + 2 + sizeof(struct ieee80211_vht_cap)
++		       + 64 /* HE capabilities IE */
+ 		       + 4 + sizeof(struct ieee80211_ie_htcap)
+ #ifdef IEEE80211_SUPPORT_SUPERG
+ 		       + sizeof(struct ieee80211_ath_ie)
+@@ -2902,6 +2903,29 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
+ 			frm = ieee80211_add_vhtcap(frm, ni);
+ 		}
+ 
++		/*
++		 * Emit STA HE Capabilities IE (802.11ax) if the driver
++		 * provided one for this band and the AP advertised HE.
++		 */
++		if (ni->ni_ies.hecap_ie != NULL) {
++			const uint8_t *he_ie = NULL;
++			uint8_t he_len = 0;
++
++			if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
++			    ic->ic_he_cap_ie_5g_len > 0) {
++				he_ie = ic->ic_he_cap_ie_5g;
++				he_len = ic->ic_he_cap_ie_5g_len;
++			} else if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
++			    ic->ic_he_cap_ie_2g_len > 0) {
++				he_ie = ic->ic_he_cap_ie_2g;
++				he_len = ic->ic_he_cap_ie_2g_len;
++			}
++			if (he_ie != NULL && he_len <= 64) {
++				memcpy(frm, he_ie, he_len);
++				frm += he_len;
++			}
++		}
++
+ 		frm = ieee80211_add_wpa(frm, vap);
+ 		if ((vap->iv_flags & IEEE80211_F_WME) &&
+ 		    ni->ni_ies.wme_ie != NULL)
+diff --git a/sys/net80211/ieee80211_sta.c b/sys/net80211/ieee80211_sta.c
+index 36dacc7da..d67781676 100644
+--- a/sys/net80211/ieee80211_sta.c
++++ b/sys/net80211/ieee80211_sta.c
+@@ -1782,6 +1782,8 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
+ 
+ 		rates = xrates = wme = htcap = htinfo = NULL;
+ 		vhtcap = vhtopmode = NULL;
++		memset(ni->ni_he_cap_ie, 0, sizeof(ni->ni_he_cap_ie));
++		memset(ni->ni_he_oper_ie, 0, sizeof(ni->ni_he_oper_ie));
+ 		while (efrm - frm > 1) {
+ 			IEEE80211_VERIFY_LENGTH(efrm - frm, frm[1] + 2, return);
+ 			switch (*frm) {
+@@ -1821,6 +1823,18 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
+ 			case IEEE80211_ELEMID_VHT_OPMODE:
+ 				vhtopmode = frm;
+ 				break;
++			case IEEE80211_ELEMID_EXTFIELD:
++				if (frm[1] >= 1) {
++					size_t ielen = (size_t)frm[1] + 2;
++					if (frm[2] == IEEE80211_ELEMID_EXT_HE_CAPA &&
++					    ielen <= sizeof(ni->ni_he_cap_ie)) {
++						memcpy(ni->ni_he_cap_ie, frm, ielen);
++					} else if (frm[2] == IEEE80211_ELEMID_EXT_HE_OPER &&
++					    ielen <= sizeof(ni->ni_he_oper_ie)) {
++						memcpy(ni->ni_he_oper_ie, frm, ielen);
++					}
++				}
++				break;
+ 			}
+ 			frm += frm[1] + 2;
+ 		}
+diff --git a/sys/net80211/ieee80211_var.h b/sys/net80211/ieee80211_var.h
+index f38489174..03ced79ab 100644
+--- a/sys/net80211/ieee80211_var.h
++++ b/sys/net80211/ieee80211_var.h
+@@ -262,6 +262,12 @@ struct ieee80211com {
+ 	uint32_t		ic_vhtextcaps;	/* VHT extended capabilities (TODO) */
+ 	uint32_t		ic_vht_spare[3];
+ 
++	/* HE (802.11ax) STA Capabilities IE templates provided by driver */
++	uint8_t			ic_he_cap_ie_5g[64];
++	uint8_t			ic_he_cap_ie_5g_len;
++	uint8_t			ic_he_cap_ie_2g[64];
++	uint8_t			ic_he_cap_ie_2g_len;
++
+ 	/* optional state for Atheros SuperG protocol extensions */
+ 	struct ieee80211_superg	*ic_superg;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,59 @@
+From 26f3af971fb596062e64f63fed71297c7db10d29 Mon Sep 17 00:00:00 2001
+From: Ultranix <Ultranix@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:50:32 +0800
+Subject: [PATCH 5/6] linuxkpi_80211: re-sync scan_to_auth immediately when
+ iv_bss changes mid-transition
+
+---
+ sys/compat/linuxkpi/common/src/linux_80211.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/sys/compat/linuxkpi/common/src/linux_80211.c b/sys/compat/linuxkpi/common/src/linux_80211.c
+index e6120d544..860710c2b 100644
+--- a/sys/compat/linuxkpi/common/src/linux_80211.c
++++ b/sys/compat/linuxkpi/common/src/linux_80211.c
+@@ -3009,6 +3009,8 @@ lkpi_sta_init_to_scan(struct ieee80211vap *vap, enum ieee80211_state nstate, int
+ }
+ 
+ /* UP2 */
++static int lkpi_sta_auth_to_scan(struct ieee80211vap *, enum ieee80211_state, int);
++
+ static int
+ lkpi_sta_scan_to_auth(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ {
+@@ -3025,8 +3027,10 @@ lkpi_sta_scan_to_auth(struct ieee80211vap *vap, enum ieee80211_state nstate, int
+ 	struct ieee80211_prep_tx_info prep_tx_info;
+ 	uint32_t changed;
+ 	int error;
+-	bool synched, can_ht;
++	bool synched, can_ht, retried;
+ 
++	retried = false;
++retry:
+ 	/*
+ 	 * In here we use vap->iv_bss until lvif->lvif_bss is set.
+ 	 * For all later (STATE >= AUTH) functions we need to use the lvif
+@@ -3251,6 +3255,20 @@ lkpi_sta_scan_to_auth(struct ieee80211vap *vap, enum ieee80211_state nstate, int
+ 	LKPI_80211_LSTA_TXQ_LOCK(lsta);
+ 	lsta->txq_ready = synched;
+ 	LKPI_80211_LSTA_TXQ_UNLOCK(lsta);
++	if (!synched && !retried && vap->iv_bss != NULL) {
++		/*
++		 * vap->iv_bss changed while IEEE80211_LOCK was dropped during
++		 * scan_to_auth (e.g. wpa_supplicant join1() overriding an
++		 * earlier node). Leaving txq_ready=false silently drops the
++		 * AUTH frame and causes a 10s Association timeout. Tear down
++		 * the stale lvif_bss immediately and re-sync to the new iv_bss.
++		 */
++		ieee80211_free_node(ni);
++		ni = NULL;
++		retried = true;
++		(void)lkpi_sta_auth_to_scan(vap, IEEE80211_S_SCAN, arg);
++		goto retry;
++	}
+ 	goto out_relocked;
+ 
+ out:
+-- 
+2.54.0 (Apple Git-157)
+

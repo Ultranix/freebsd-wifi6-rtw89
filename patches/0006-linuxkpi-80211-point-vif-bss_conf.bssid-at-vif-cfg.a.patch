@@ -1,0 +1,26 @@
+From bc69e86e52b93c97d6612e49e424d9119a3edf6f Mon Sep 17 00:00:00 2001
+From: Ultranix <Ultranix@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:04:12 +0800
+Subject: [PATCH 6/6] linuxkpi/80211: point vif->bss_conf.bssid at
+ vif->cfg.ap_addr to prevent UAF on disconnect
+
+---
+ sys/compat/linuxkpi/common/src/linux_80211.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sys/compat/linuxkpi/common/src/linux_80211.c b/sys/compat/linuxkpi/common/src/linux_80211.c
+index 860710c2b..18a2d651b 100644
+--- a/sys/compat/linuxkpi/common/src/linux_80211.c
++++ b/sys/compat/linuxkpi/common/src/linux_80211.c
+@@ -3115,7 +3115,7 @@ lkpi_sta_scan_to_auth(struct ieee80211vap *vap, enum ieee80211_state nstate, int
+ 	/* Set bss info (bss_info_changed). */
+ 	bss_changed = 0;
+ 	IEEE80211_ADDR_COPY(vif->cfg.ap_addr, ni->ni_bssid);
+-	vif->bss_conf.bssid = ni->ni_bssid;
++	vif->bss_conf.bssid = vif->cfg.ap_addr;
+ 	bss_changed |= BSS_CHANGED_BSSID;
+ 	vif->bss_conf.txpower = ni->ni_txpower;
+ 	bss_changed |= BSS_CHANGED_TXPOWER;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,39 @@
+From f3911caf3f5f712cf8ba2e1921be17d51832fdec Mon Sep 17 00:00:00 2001
+From: Ultranix <Ultranix@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:45:42 +0800
+Subject: [PATCH 4/6] linuxkpi_80211: gracefully reset stale lvif_bss on
+ AUTH->AUTH instead of ENOTRECOVERABLE
+
+---
+ sys/compat/linuxkpi/common/src/linux_80211.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/sys/compat/linuxkpi/common/src/linux_80211.c b/sys/compat/linuxkpi/common/src/linux_80211.c
+index a3eac4390..e6120d544 100644
+--- a/sys/compat/linuxkpi/common/src/linux_80211.c
++++ b/sys/compat/linuxkpi/common/src/linux_80211.c
+@@ -4076,6 +4076,21 @@ lkpi_sta_a_to_a(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
+ 		    lvif->lvif_bss_synched);
+ #endif
+ 		LKPI_80211_LVIF_UNLOCK(lvif);
++		if (nstate == IEEE80211_S_AUTH && vap->iv_bss != NULL) {
++			/*
++			 * net80211 switched vap->iv_bss while still in AUTH
++			 * (e.g. wpa_supplicant join1() overriding an earlier
++			 * AUTH attempt). Tear down the stale lvif_bss via
++			 * auth_to_scan and re-enter AUTH for the new iv_bss
++			 * instead of failing with ENOTRECOVERABLE (error 95).
++			 */
++			wiphy_unlock(hw->wiphy);
++			IEEE80211_LOCK(vap->iv_ic);
++			if (lvif->lvif_bss != NULL)
++				(void)lkpi_sta_auth_to_scan(vap,
++				    IEEE80211_S_SCAN, arg);
++			return (lkpi_sta_scan_to_auth(vap, nstate, arg));
++		}
+ 		error = ENOTRECOVERABLE;
+ 		goto out;
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+

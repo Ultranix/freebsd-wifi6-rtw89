@@ -1,0 +1,55 @@
+From 1aa8f72d120bfdcb52acf3d219261e272a35bc77 Mon Sep 17 00:00:00 2001
+From: Ultranix <Ultranix@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 08:49:46 +0800
+Subject: [PATCH 3/6] linuxkpi_80211: set HT SMPS_OFF (unlock 2x2 MIMO), enable
+ RX AMSDU-in-AMPDU, batch rxq_task
+
+---
+ sys/compat/linuxkpi/common/src/linux_80211.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/sys/compat/linuxkpi/common/src/linux_80211.c b/sys/compat/linuxkpi/common/src/linux_80211.c
+index 09f8c57c0..a3eac4390 100644
+--- a/sys/compat/linuxkpi/common/src/linux_80211.c
++++ b/sys/compat/linuxkpi/common/src/linux_80211.c
+@@ -7207,15 +7207,25 @@ lkpi_ic_getradiocaps_ht(struct ieee80211com *ic, struct ieee80211_hw *hw,
+ 	 */
+ 	ic->ic_htcaps |= ht_cap->cap;
+ 
++	/*
++	 * Linux drivers (e.g., rtw89) leave HT SMPS bits as 0, relying on
++	 * mac80211 to advertise SMPS_DISABLED (0x000c) in ASSOC_REQ.
++	 * In 802.11, SMPS=00 means Static SMPS (1x1 only), which forces
++	 * Wi-Fi 5/6 APs to cap downlink to 1 spatial stream (nss=1)!
++	 */
++	if ((ic->ic_htcaps & IEEE80211_HTCAP_SMPS) == 0)
++		ic->ic_htcaps |= IEEE80211_HTCAP_SMPS_OFF;
++
+ 	/* Then deal with the other flags. */
+ 	if (ieee80211_hw_check(hw, AMPDU_AGGREGATION))
+ 		ic->ic_htcaps |= IEEE80211_HTC_AMPDU;
++	if (ieee80211_hw_check(hw, SUPPORTS_AMSDU_IN_AMPDU))
++		ic->ic_htcaps |= IEEE80211_HTC_RX_AMSDU_AMPDU;
+ #ifdef __notyet__
+ 	if (ieee80211_hw_check(hw, TX_AMSDU))
+ 		ic->ic_htcaps |= IEEE80211_HTC_AMSDU;
+ 	if (ieee80211_hw_check(hw, SUPPORTS_AMSDU_IN_AMPDU))
+-		ic->ic_htcaps |= (IEEE80211_HTC_RX_AMSDU_AMPDU |
+-		    IEEE80211_HTC_TX_AMSDU_AMPDU);
++		ic->ic_htcaps |= IEEE80211_HTC_TX_AMSDU_AMPDU;
+ #endif
+ 
+ 	IMPROVE("PS, ampdu_*, ht_cap.mcs.tx_params, ...");
+@@ -8838,7 +8848,8 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb,
+ #endif
+ 		goto err;
+ 	}
+-	taskqueue_enqueue(taskqueue_thread, &lhw->rxq_task);
++	if (mbufq_len(&lhw->rxq) == 1)
++		taskqueue_enqueue(taskqueue_thread, &lhw->rxq_task);
+ 	LKPI_80211_LHW_RXQ_UNLOCK(lhw);
+ 
+ 	IMPROVE();
+-- 
+2.54.0 (Apple Git-157)
+
